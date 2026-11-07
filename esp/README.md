@@ -30,6 +30,29 @@ cargo run --release --locked -- --direct <esp-ip>      # port defaults to 8765
   cargo test --target aarch64-apple-darwin   # use your host triple
   ```
 
+## Choosing a board
+
+The chip differs between boards (and the HAL's chip feature cannot change at
+runtime), so the board is a Cargo feature, reported at boot as `BOARD_MODEL`:
+
+| Board | Feature | Target | Camera | RVR TX / RX |
+| --- | --- | --- | --- | --- |
+| ESP32-S3 CAM (default) | `board-s3-cam` | `xtensa-esp32s3-none-elf` | OV2640 | GPIO21 / GPIO14 |
+| ESP32 DevKit V1 | `board-devkit-v1` | `xtensa-esp32-none-elf` | none | GPIO18 (D18) / GPIO19 (D19) |
+
+```sh
+cd esp
+cargo run --release                                   # S3 camera board
+cargo run --release --no-default-features \
+    --features board-devkit-v1 --target xtensa-esp32-none-elf   # DevKit V1
+```
+
+Set `EMBODY_WIFI_SSID` / `EMBODY_WIFI_PASSWORD` for either. On the DevKit
+there is no video, driving and telemetry are unchanged. Pin maps live in
+`src/bin/main.rs` (`rvr_tx_pin!` / `rvr_rx_pin!`). The DevKit build has driven
+the rover with its tracks lifted; see Known issues. The wiring and camera sections below describe
+the S3 board unless stated.
+
 ## Build and flash
 
 The ESP32-S3 is Xtensa, which stable Rust cannot target, so you need
@@ -46,9 +69,7 @@ USB-serial chip (usually labelled COM or UART; it shows up as
 `/dev/cu.usbserial-*` or `/dev/cu.wchusbserial*`), because the console log
 goes to UART0. The other port (USB/OTG) is the S3's native USB. Use a data
 cable (not charge-only). If flashing stalls at "Connecting...", hold BOOT,
-tap RST, then release BOOT. The C6 version of this crate is in git history
-(commit `1d3933f`); the classic ESP32 (DevKit V1) version was never
-committed.
+tap RST, then release BOOT.
 
 Wi-Fi credentials are read from the build environment and baked into the
 binary. They are not stored in any tracked file:
@@ -130,6 +151,42 @@ ones only drop a frame.
 - Do not power the board from USB and from the RVR at the same time unless
   your board has a diode on VIN. Unplug the RVR 5 V while flashing.
 
+## Known issues (DevKit V1, `Orang lama` network)
+
+- The Wi-Fi link still stalls under steady traffic, after anything from a few
+  seconds to about a minute, while the firmware keeps running. The cause is
+  unknown. A larger send queue and disabling A-MPDU TX are set as experiments
+  and are not proven to help. Testing another network is the next step.
+- With identical commands the right side has moved 55-70% as far as the left,
+  and at times almost not at all. The packets decode identically for both
+  sides, so this looks mechanical, but the cause is not confirmed.
+- Duty is 255 (maximum), with no ramp. Keep the tracks lifted when testing.
+- Opening the serial port can reset the board, ending any desktop session.
+
+## Motor reports
+
+The firmware enables the RVR's stall, fault and thermal reports and logs them.
+While moving and for 1 s after, it also logs encoder counts every 500 ms, and
+motor temperatures every 2 s. The SDK does not label which encoder is which.
+
+## Network self-recovery
+
+The Wi-Fi link has been seen to stop passing traffic while the firmware keeps
+running, with no disconnect event, until the board is reset. So every 3 s the
+firmware makes a small TCP connection attempt to the router on port 80; any
+answer, including a refusal, counts as working. After 3 failed checks in a row
+(about 10 s) it stops the motors and resets itself. It also resets if Wi-Fi and
+DHCP are not up 60 s after boot.
+
+A router answering or a desktop command arriving proves the link works, and the
+3-check limit applies from then on. If nothing has proven it 45 s after DHCP, the
+board resets anyway, so a link that dies early cannot leave it stuck. On a router
+that ignores port 80, an idle board therefore restarts about once a minute until
+a desktop connects, which does not move the rover.
+
+The board is back about 15 s after a reset. The desktop app does not reconnect
+by itself, so run it again. This recovers from the dropout but does not fix it.
+
 ## Latency
 
 Estimates, not measurements. A keypress is sent as soon as the key state
@@ -160,14 +217,15 @@ focus releases all keys.
   stops the motors, as on the Pi.
 - `rvr_connected` is true only after the rover has answered a battery query.
   If the rover is off at boot, the ESP32 retries every 5 s (the Pi agent does
-  not retry).
+  not retry). The same retry runs if the rover goes quiet later: no packet for
+  1.5 s (25 s if its sensor stream is not running) reports the link as down.
 - Only one desktop can be connected at a time.
 - Each new camera frame goes out as a `V` packet (one JPEG) after the next
   telemetry packet, so the desktop's video window, `snapshot` and the brain's
   `look` tool work as they do with the Pi.
 - After connecting, the firmware subscribes to the RVR's IMU, locator and
   velocity streams every 50 ms and reports `pose` (x, y in metres, yaw in
-  degrees) in telemetry, also every 50 ms. A pose older than 300 ms is sent
+  degrees) in telemetry, every 50 ms on the S3 and every 250 ms on the DevKit. A pose older than 300 ms is sent
   as `null`. If the RVR rejects the stream setup, driving still works and
   telemetry's `error` says so.
 - `{"vel":[m/s, deg/s]}` drives with the RVR's closed-loop

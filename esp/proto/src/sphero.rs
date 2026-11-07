@@ -25,7 +25,7 @@ const TARGET_NORDIC: u8 = 1;
 const TARGET_ST: u8 = 2;
 
 pub const DID_POWER: u8 = 0x13;
-const DID_DRIVE: u8 = 0x16;
+pub const DID_DRIVE: u8 = 0x16;
 pub const DID_SENSOR: u8 = 0x18;
 
 const CID_WAKE: u8 = 0x0D;
@@ -34,6 +34,15 @@ const CID_RAW_MOTORS: u8 = 0x01;
 const CID_RESET_YAW: u8 = 0x06;
 const CID_SET_CONTROL_TIMEOUT: u8 = 0x22;
 const CID_DRIVE_RC_SI: u8 = 0x34;
+
+const CID_ENABLE_MOTOR_STALL_NOTIFY: u8 = 0x25;
+pub const CID_MOTOR_STALL_NOTIFY: u8 = 0x26;
+const CID_ENABLE_MOTOR_FAULT_NOTIFY: u8 = 0x27;
+pub const CID_MOTOR_FAULT_NOTIFY: u8 = 0x28;
+const CID_ENABLE_MOTOR_THERMAL_NOTIFY: u8 = 0x4C;
+pub const CID_MOTOR_THERMAL_NOTIFY: u8 = 0x4D;
+pub const CID_MOTOR_THERMAL_STATUS: u8 = 0x4B;
+pub const CID_ENCODER_COUNTS: u8 = 0x53;
 
 const CID_RESET_LOCATOR: u8 = 0x13;
 const CID_CONFIGURE_STREAMING: u8 = 0x39;
@@ -154,6 +163,31 @@ pub fn raw_motors(seq: u8, left: i16, right: i16) -> Frame {
         Reply::OnError,
         &[l[0], l[1], r[0], r[1]],
     )
+}
+
+/// `drive.enable_motor_stall_notify`.
+pub fn enable_motor_stall_notify(seq: u8) -> Frame {
+    encode(TARGET_ST, DID_DRIVE, CID_ENABLE_MOTOR_STALL_NOTIFY, seq, Reply::Always, &[1])
+}
+
+/// `drive.enable_motor_fault_notify`.
+pub fn enable_motor_fault_notify(seq: u8) -> Frame {
+    encode(TARGET_ST, DID_DRIVE, CID_ENABLE_MOTOR_FAULT_NOTIFY, seq, Reply::Always, &[1])
+}
+
+/// `sensor.enable_motor_thermal_protection_status_notify`.
+pub fn enable_motor_thermal_notify(seq: u8) -> Frame {
+    encode(TARGET_ST, DID_SENSOR, CID_ENABLE_MOTOR_THERMAL_NOTIFY, seq, Reply::Always, &[1])
+}
+
+/// `sensor.get_motor_thermal_protection_status`.
+pub fn motor_thermal_status(seq: u8) -> Frame {
+    encode(TARGET_ST, DID_SENSOR, CID_MOTOR_THERMAL_STATUS, seq, Reply::Always, &[])
+}
+
+/// `sensor.get_encoder_counts`: answered with two big-endian `i32`s.
+pub fn encoder_counts(seq: u8) -> Frame {
+    encode(TARGET_ST, DID_SENSOR, CID_ENCODER_COUNTS, seq, Reply::Always, &[])
 }
 
 /// `drive.reset_yaw`: the current heading becomes yaw 0.
@@ -398,6 +432,21 @@ mod tests {
             raw_motors(5, 70, -70).as_bytes(),
             [0x8D, 0x1E, 0x02, 0x16, 0x01, 0x05, 0x01, 0x46, 0x02, 0x46, 0x34, 0xD8]
         );
+    }
+
+    #[test]
+    fn raw_motors_decodes_to_the_same_payload_at_every_sequence_number() {
+        for seq in 0..=255u8 {
+            let frame = raw_motors(seq, 255, 255);
+            let mut decoder = Decoder::new();
+            let packet = frame
+                .as_bytes()
+                .iter()
+                .find_map(|&byte| decoder.push(byte))
+                .expect("frame must decode");
+            assert_eq!(packet.seq, seq);
+            assert_eq!(packet.data(), [1, 255, 1, 255]);
+        }
     }
 
     #[test]

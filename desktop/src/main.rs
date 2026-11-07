@@ -21,7 +21,7 @@ use transport::Connection;
 
 /// Key state is also sent immediately whenever it changes; this heartbeat only
 /// keeps the rover's 500 ms dead-man timeout fed.
-const HEARTBEAT: Duration = Duration::from_millis(50);
+const HEARTBEAT: Duration = Duration::from_millis(100);
 const DRAW_INTERVAL: Duration = Duration::from_millis(100);
 /// JSON mode reports telemetry at most this often.
 const TELEMETRY_INTERVAL: Duration = Duration::from_millis(200);

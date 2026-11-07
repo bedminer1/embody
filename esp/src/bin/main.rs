@@ -1,4 +1,5 @@
-//! Embody rover agent for an ESP32-S3 camera board: replaces `pi/agent.py`.
+//! Embody rover agent for an ESP32-S3 camera board or a classic ESP32
+//! DevKit V1 (chosen by Cargo feature, see `BOARD_MODEL`): replaces `pi/agent.py`.
 //!
 //! The desktop app connects over TCP (port 8765) and sends WASD key frames
 //! or closed-loop velocity commands; this firmware turns them into Sphero RVR
@@ -18,6 +19,7 @@
 )]
 
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use embassy_executor::Spawner;
 use embassy_futures::select::select;
@@ -35,11 +37,15 @@ use embody_proto::wire::{self, Command, Pose, Telemetry};
 use esp_backtrace as _;
 use esp_hal::Async;
 use esp_hal::clock::CpuClock;
+#[cfg(feature = "camera")]
 use esp_hal::i2c::master::{Config as I2cConfig, I2c};
+#[cfg(feature = "camera")]
 use esp_hal::lcd_cam::LcdCam;
+#[cfg(feature = "camera")]
 use esp_hal::lcd_cam::cam::{Camera, Config as CameraConfig, VsyncFilterThreshold};
-use esp_hal::time::Rate;
 use esp_hal::rng::Rng;
+#[cfg(feature = "camera")]
+use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::uart::{Config as UartConfig, Uart, UartRx, UartTx};
 use esp_radio::wifi::{
@@ -50,7 +56,20 @@ use static_cell::StaticCell;
 
 extern crate alloc;
 
+#[cfg(feature = "camera")]
 mod camera;
+
+/// Which board this firmware was built for (a Cargo feature, because the
+/// chip differs and its HAL features cannot change at runtime).
+#[cfg(feature = "board-s3-cam")]
+const BOARD_MODEL: &str = "ESP32-S3 CAM (OV2640)";
+#[cfg(feature = "board-devkit-v1")]
+const BOARD_MODEL: &str = "ESP32 DevKit V1 (no camera)";
+
+#[cfg(not(any(feature = "board-s3-cam", feature = "board-devkit-v1")))]
+compile_error!("enable exactly one board feature: board-s3-cam or board-devkit-v1");
+#[cfg(all(feature = "board-s3-cam", feature = "board-devkit-v1"))]
+compile_error!("board-s3-cam and board-devkit-v1 are mutually exclusive");
 
 // This creates a default app-descriptor required by the esp-idf bootloader.
 // For more information see: <https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/system/app_image_format.html#application-description>
@@ -60,8 +79,9 @@ esp_bootloader_esp_idf::esp_app_desc!();
 
 /// Same port the Pi agent serves, so the desktop only needs a new host.
 const TCP_PORT: u16 = 8765;
-/// Full-speed duty (matches `--speed` default in `pi/agent.py`).
-const SPEED: u8 = 70;
+/// Full-speed duty: the maximum. The Pi agent defaults to 70, which left the
+/// right side of this rover stalled.
+const SPEED: u8 = 255;
 /// Inner-track forward duty while pivoting, percent (matches agent.env).
 const PIVOT_FORWARD_PERCENT: u8 = 60;
 /// Keys older than this count as released (matches the Pi agent).
@@ -73,7 +93,11 @@ const MOTOR_REFRESH: Duration = Duration::from_millis(200);
 /// Longest the rover task sleeps without a key change (stale-key detection).
 const LOOP_POLL: Duration = Duration::from_millis(20);
 /// Telemetry carries the pose the desktop's controller closes its loop on.
+#[cfg(feature = "camera")]
 const TELEMETRY_PERIOD: Duration = Duration::from_millis(50);
+/// The DevKit's Wi-Fi link has held up best at this rate; 50 ms stalled it.
+#[cfg(not(feature = "camera"))]
+const TELEMETRY_PERIOD: Duration = Duration::from_millis(250);
 /// RVR sensor streaming period (the SDK's minimum is 33 ms).
 const STREAM_PERIOD_MS: u16 = 50;
 /// A pose older than this is reported as unavailable.
@@ -82,6 +106,21 @@ const POSE_STALE: Duration = Duration::from_millis(300);
 const MAX_LINEAR: f32 = 1.0;
 const MAX_YAW_RATE: f32 = 360.0;
 const REPLY_TIMEOUT: Duration = Duration::from_millis(1500);
+/// No packet from the RVR for this long means it went quiet. The stream sends
+/// one every 50 ms when it is running; otherwise only battery replies arrive.
+const RVR_SILENCE_STREAMING: Duration = Duration::from_millis(1500);
+const RVR_SILENCE_NO_STREAM: Duration = Duration::from_secs(25);
+/// How often the firmware checks that it can still reach the router.
+const NET_CHECK_PERIOD: Duration = Duration::from_secs(3);
+const NET_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+/// Consecutive failed checks before the board resets itself.
+const NET_CHECK_FAILURES: u8 = 3;
+/// Port probed on the router. Any answer counts, even a refusal.
+const NET_CHECK_PORT: u16 = 80;
+/// Reset if nothing has proven the link works this long after it came up.
+const NET_UNPROVEN_LIMIT: Duration = Duration::from_secs(45);
+/// Reset if Wi-Fi plus DHCP has not come up this long after boot.
+const NET_BOOT_LIMIT: Duration = Duration::from_secs(60);
 
 const WIFI_SSID: &str = match option_env!("EMBODY_WIFI_SSID") {
     Some(value) => value,
@@ -104,6 +143,41 @@ const WIFI_PASSWORD: &str = match option_env!("EMBODY_WIFI_PASSWORD") {
 // Arduino examples): XCLK 15, SIOD 4, SIOC 5, VSYNC 6, HREF 7, PCLK 13,
 // D0-D7 = 11, 9, 8, 10, 12, 18, 17, 16, no PWDN or RESET line. Check your
 // board's schematic; other boards (e.g. the XIAO ESP32S3 Sense) differ.
+
+/// RVR UART pins per board. Cross the wires: ESP TX -> RVR RX.
+/// DevKit V1: GPIO18 (D18, TX -> RVR RX) / GPIO19 (D19, RX <- RVR TX); free
+/// pins that are not flash, strapping or input-only.
+#[cfg(feature = "board-s3-cam")]
+macro_rules! rvr_tx_pin {
+    ($p:ident) => {
+        $p.GPIO21
+    };
+}
+#[cfg(feature = "board-s3-cam")]
+macro_rules! rvr_rx_pin {
+    ($p:ident) => {
+        $p.GPIO14
+    };
+}
+#[cfg(feature = "board-devkit-v1")]
+macro_rules! rvr_tx_pin {
+    ($p:ident) => {
+        $p.GPIO18
+    };
+}
+#[cfg(feature = "board-devkit-v1")]
+macro_rules! rvr_rx_pin {
+    ($p:ident) => {
+        $p.GPIO19
+    };
+}
+
+// ---- counters ------------------------------------------------------------
+
+/// Desktop commands received; a change proves the Wi-Fi link is working.
+static COMMANDS_RX: AtomicU32 = AtomicU32::new(0);
+/// UART read errors, so only some of them are logged.
+static UART_ERRORS: AtomicU32 = AtomicU32::new(0);
 
 // ---- state shared between tasks ------------------------------------------
 
@@ -128,6 +202,8 @@ struct Shared {
     /// True only after the RVR has answered a battery query.
     rvr_connected: bool,
     battery: Option<u8>,
+    /// When a valid packet last arrived from the RVR.
+    last_packet: Option<Instant>,
     /// Why the RVR link is down (cleared once it connects).
     link_error: Option<&'static str>,
     /// Most recent error the RVR reported for a command.
@@ -154,6 +230,7 @@ impl Shared {
             motion: Motion::Keys(0),
             last_command: None,
             rvr_connected: false,
+            last_packet: None,
             battery: None,
             link_error: None,
             fault: None,
@@ -170,8 +247,7 @@ impl Shared {
             (_, Some(at)) if at.elapsed() > COMMAND_TIMEOUT => Drive::Tracks(0, 0),
             (_, None) => Drive::Tracks(0, 0),
             (Motion::Keys(keys), _) => {
-                let (left, right) =
-                    drive::tracks(keys, SPEED.into(), PIVOT_FORWARD_PERCENT.into());
+                let (left, right) = drive::tracks(keys, SPEED.into(), PIVOT_FORWARD_PERCENT.into());
                 Drive::Tracks(left, right)
             }
             (Motion::Velocity(linear, yaw_rate), _) => Drive::Velocity(linear, yaw_rate),
@@ -237,6 +313,7 @@ fn set_motion(motion: Motion) {
     MOTION_CHANGED.signal(());
 }
 
+#[cfg(feature = "camera")]
 fn report_camera(error: Option<&'static str>) {
     with_shared(|s| s.camera_error = error);
 }
@@ -276,8 +353,8 @@ async fn main(spawner: Spawner) -> ! {
         UartConfig::default().with_baudrate(115_200),
     )
     .expect("invalid UART config")
-    .with_rx(peripherals.GPIO14)
-    .with_tx(peripherals.GPIO21)
+    .with_rx(rvr_rx_pin!(peripherals))
+    .with_tx(rvr_tx_pin!(peripherals))
     .into_async()
     .split();
     spawner
@@ -285,49 +362,61 @@ async fn main(spawner: Spawner) -> ! {
         .expect("failed to spawn task");
     spawner.spawn(rover(tx)).expect("failed to spawn task");
 
-    // Camera: 20 MHz XCLK, as in Espressif's driver. A missing or failed
-    // camera only disables video; driving does not depend on it.
-    let lcd_cam = LcdCam::new(peripherals.LCD_CAM);
-    let camera_config = CameraConfig::default()
-        .with_frequency(Rate::from_mhz(20))
-        .with_vsync_filter_threshold(VsyncFilterThreshold::Four);
-    let camera = Camera::new(lcd_cam.cam, peripherals.DMA_CH0, camera_config)
-        .expect("invalid camera config")
-        .with_master_clock(peripherals.GPIO15)
-        .with_pixel_clock(peripherals.GPIO13)
-        .with_vsync(peripherals.GPIO6)
-        .with_h_enable(peripherals.GPIO7)
-        .with_data0(peripherals.GPIO11)
-        .with_data1(peripherals.GPIO9)
-        .with_data2(peripherals.GPIO8)
-        .with_data3(peripherals.GPIO10)
-        .with_data4(peripherals.GPIO12)
-        .with_data5(peripherals.GPIO18)
-        .with_data6(peripherals.GPIO17)
-        .with_data7(peripherals.GPIO16);
-    let sccb = I2c::new(
-        peripherals.I2C0,
-        I2cConfig::default().with_frequency(Rate::from_khz(100)),
-    )
-    .expect("invalid I2C config")
-    .with_sda(peripherals.GPIO4)
-    .with_scl(peripherals.GPIO5);
-    // A ring of DMA descriptors with about 50 ms of headroom at VGA.
-    let stream = esp_hal::dma_rx_stream_buffer!(40_000, 4000);
-    spawner
-        .spawn(camera::run(camera, sccb, stream, report_camera))
-        .expect("failed to spawn task");
+    #[cfg(feature = "camera")]
+    {
+        // Camera: 20 MHz XCLK, as in Espressif's driver. A missing or failed
+        // camera only disables video; driving does not depend on it.
+        let lcd_cam = LcdCam::new(peripherals.LCD_CAM);
+        let camera_config = CameraConfig::default()
+            .with_frequency(Rate::from_mhz(20))
+            .with_vsync_filter_threshold(VsyncFilterThreshold::Four);
+        let camera = Camera::new(lcd_cam.cam, peripherals.DMA_CH0, camera_config)
+            .expect("invalid camera config")
+            .with_master_clock(peripherals.GPIO15)
+            .with_pixel_clock(peripherals.GPIO13)
+            .with_vsync(peripherals.GPIO6)
+            .with_h_enable(peripherals.GPIO7)
+            .with_data0(peripherals.GPIO11)
+            .with_data1(peripherals.GPIO9)
+            .with_data2(peripherals.GPIO8)
+            .with_data3(peripherals.GPIO10)
+            .with_data4(peripherals.GPIO12)
+            .with_data5(peripherals.GPIO18)
+            .with_data6(peripherals.GPIO17)
+            .with_data7(peripherals.GPIO16);
+        let sccb = I2c::new(
+            peripherals.I2C0,
+            I2cConfig::default().with_frequency(Rate::from_khz(100)),
+        )
+        .expect("invalid I2C config")
+        .with_sda(peripherals.GPIO4)
+        .with_scl(peripherals.GPIO5);
+        // A ring of DMA descriptors with about 50 ms of headroom at VGA.
+        let stream = esp_hal::dma_rx_stream_buffer!(40_000, 4000);
+        spawner
+            .spawn(camera::run(camera, sccb, stream, report_camera))
+            .expect("failed to spawn task");
+    }
 
     // Wi-Fi + network stack.
     static RADIO: StaticCell<esp_radio::Controller<'static>> = StaticCell::new();
     let radio = RADIO.init(esp_radio::init().expect("Failed to initialize Wi-Fi controller"));
     let (controller, interfaces) =
-        esp_radio::wifi::new(radio, peripherals.WIFI, Default::default())
+        esp_radio::wifi::new(
+            radio,
+            peripherals.WIFI,
+            // Experiment against the Wi-Fi link stalling under steady traffic;
+            // neither setting is proven to help. Send slots also gate receiving,
+            // and frame aggregation may delay the callback that frees them.
+            esp_radio::wifi::Config::default()
+                .with_tx_queue_size(30)
+                .with_ampdu_tx_enable(false),
+        )
             .expect("Failed to initialize Wi-Fi controller");
 
     let rng = Rng::new();
     let seed = (u64::from(rng.random()) << 32) | u64::from(rng.random());
-    static RESOURCES: StaticCell<StackResources<3>> = StaticCell::new();
+    static RESOURCES: StaticCell<StackResources<4>> = StaticCell::new();
     let (stack, runner) = embassy_net::new(
         interfaces.sta,
         embassy_net::Config::dhcpv4(Default::default()),
@@ -343,8 +432,11 @@ async fn main(spawner: Spawner) -> ! {
     spawner
         .spawn(tcp_server(stack))
         .expect("failed to spawn task");
+    spawner
+        .spawn(network_watchdog(stack))
+        .expect("failed to spawn task");
 
-    info!("Embody ESP32-S3 agent started");
+    info!("Embody agent started on {BOARD_MODEL}");
     loop {
         Timer::after(Duration::from_secs(3600)).await;
     }
@@ -391,13 +483,92 @@ async fn net_runner(mut runner: Runner<'static, WifiDevice<'static>>) {
     runner.run().await
 }
 
+// ---- network self-recovery -----------------------------------------------
+
+/// True if the router answered a TCP connection attempt in any way. A refusal
+/// proves the link works just as well as an accepted connection.
+async fn router_answers(stack: Stack<'static>, router: embassy_net::Ipv4Address) -> bool {
+    let mut rx_buffer = [0u8; 64];
+    let mut tx_buffer = [0u8; 64];
+    let mut socket = TcpSocket::new(stack, &mut rx_buffer, &mut tx_buffer);
+    let answered = matches!(
+        with_timeout(
+            NET_CHECK_TIMEOUT,
+            socket.connect((router, NET_CHECK_PORT))
+        )
+        .await,
+        Ok(Ok(())) | Ok(Err(embassy_net::tcp::ConnectError::ConnectionReset))
+    );
+    socket.abort();
+    let _ = with_timeout(Duration::from_millis(100), socket.flush()).await;
+    answered
+}
+
+/// The Wi-Fi link can go deaf while the firmware keeps running and without any
+/// disconnect event, and only a reset brings it back. Reset when the path stops
+/// working. A router answering or a desktop command arriving proves the link.
+/// Once proven, 3 failed checks reset the board; before that, a longer limit
+/// applies, so the link dying early cannot leave the board stuck for good.
+#[embassy_executor::task]
+async fn network_watchdog(stack: Stack<'static>) {
+    if with_timeout(NET_BOOT_LIMIT, stack.wait_config_up())
+        .await
+        .is_err()
+    {
+        warn!("No network {}s after boot; resetting", NET_BOOT_LIMIT.as_secs());
+        reset_board().await;
+    }
+    let up_at = Instant::now();
+    let mut proven = false;
+    let mut failures = 0;
+    let mut commands = COMMANDS_RX.load(Ordering::Relaxed);
+    loop {
+        Timer::after(NET_CHECK_PERIOD).await;
+        let Some(router) = stack.config_v4().and_then(|config| config.gateway) else {
+            continue;
+        };
+        let answered = router_answers(stack, router).await;
+        let received = COMMANDS_RX.load(Ordering::Relaxed);
+        if answered || received != commands {
+            if !proven {
+                info!("Network link proven; auto-reset uses the short limit");
+            }
+            proven = true;
+            failures = 0;
+        } else if proven {
+            failures += 1;
+            warn!("Router check failed ({failures}/{NET_CHECK_FAILURES})");
+            if failures >= NET_CHECK_FAILURES {
+                warn!("Network path is dead; resetting");
+                reset_board().await;
+            }
+        } else if up_at.elapsed() >= NET_UNPROVEN_LIMIT {
+            warn!("Link never proven after {}s; resetting", NET_UNPROVEN_LIMIT.as_secs());
+            reset_board().await;
+        }
+        commands = received;
+    }
+}
+
+async fn reset_board() {
+    // Never keep driving: stop first and give the rover task time to send it.
+    // If the reset beat it, the RVR's own control timeout would still stop it.
+    clear_keys();
+    Timer::after(Duration::from_millis(200)).await;
+    esp_hal::system::software_reset();
+}
+
 // ---- desktop connection --------------------------------------------------
 
 #[embassy_executor::task]
 async fn tcp_server(stack: Stack<'static>) {
     let mut rx_buffer = [0u8; 1024];
     // Room for a good part of a JPEG frame, so video keeps the link busy.
+    #[cfg(feature = "camera")]
     let mut tx_buffer = [0u8; 16 * 1024];
+    // Telemetry only: the size the DevKit build used before video existed.
+    #[cfg(not(feature = "camera"))]
+    let mut tx_buffer = [0u8; 1024];
     loop {
         stack.wait_config_up().await;
         if let Some(config) = stack.config_v4() {
@@ -449,6 +620,7 @@ async fn read_commands(reader: &mut TcpReader<'_>) {
         {
             return;
         }
+        COMMANDS_RX.fetch_add(1, Ordering::Relaxed);
         match wire::parse_command(&payload[..header.len]) {
             Some(Command::Keys(keys)) => set_motion(Motion::Keys(keys)),
             Some(Command::Velocity { linear, yaw_rate }) => set_motion(Motion::Velocity(
@@ -486,7 +658,8 @@ async fn write_all(writer: &mut TcpWriter<'_>, mut bytes: &[u8]) -> Result<(), (
 async fn send_updates(writer: &mut TcpWriter<'_>) {
     let mut ticker = Ticker::every(TELEMETRY_PERIOD);
     let mut frame = [0u8; 512];
-    let mut sent_frame = None;
+    #[allow(unused_mut)]
+    let mut sent_frame: Option<u32> = None;
     loop {
         let len = with_shared(|s| {
             wire::encode_telemetry(
@@ -510,6 +683,7 @@ async fn send_updates(writer: &mut TcpWriter<'_>) {
         }
         // Holding the lock while sending makes the camera skip frames
         // instead of overwriting the one in flight.
+        #[cfg(feature = "camera")]
         if let Ok(video) = camera::LATEST.try_lock()
             && video.len > 0
             && sent_frame != Some(video.seq)
@@ -524,6 +698,8 @@ async fn send_updates(writer: &mut TcpWriter<'_>) {
             }
             sent_frame = Some(video.seq);
         }
+        #[cfg(not(feature = "camera"))]
+        let _ = &mut sent_frame;
         ticker.next().await;
     }
 }
@@ -539,6 +715,7 @@ async fn uart_reader(mut rx: UartRx<'static, Async>) {
             Ok(n) => {
                 for &byte in &buf[..n] {
                     if let Some(packet) = decoder.push(byte) {
+                        with_shared(|s| s.last_packet = Some(Instant::now()));
                         if packet.is_response() && packet.error != 0 {
                             warn!(
                                 "RVR error 0x{:02x} for did 0x{:02x} cid 0x{:02x}",
@@ -556,6 +733,7 @@ async fn uart_reader(mut rx: UartRx<'static, Async>) {
                         {
                             with_shared(|s| s.battery = Some(percentage));
                         }
+                        log_motor_report(&packet);
                         if !packet.is_response() {
                             if packet.did == sphero::DID_SENSOR
                                 && packet.cid == sphero::CID_STREAMING_DATA
@@ -571,10 +749,53 @@ async fn uart_reader(mut rx: UartRx<'static, Async>) {
                 }
             }
             Err(error) => {
-                warn!("UART read error: {error:?}");
+                // Errors can repeat as fast as they are read (motor noise on
+                // the line). Pause and limit logging: printing blocks the chip,
+                // so an unthrottled loop starves Wi-Fi and the other tasks.
+                let errors = UART_ERRORS.fetch_add(1, Ordering::Relaxed);
+                if errors % 100 == 0 {
+                    warn!("UART read error: {error:?} (total {})", errors + 1);
+                }
                 decoder.reset();
+                Timer::after(Duration::from_millis(5)).await;
             }
         }
+    }
+}
+
+/// Motor health from the RVR: stall, fault and thermal reports, and encoders.
+fn log_motor_report(packet: &Packet) {
+    let be_f32 = |at: usize, data: &[u8]| {
+        data.get(at..at + 4)
+            .map(|b| f32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let data = packet.data();
+    match (packet.did, packet.cid) {
+        (sphero::DID_DRIVE, sphero::CID_MOTOR_STALL_NOTIFY) => {
+            warn!("RVR motor stall report: motor {:?} triggered {:?}", data.first(), data.get(1));
+        }
+        (sphero::DID_DRIVE, sphero::CID_MOTOR_FAULT_NOTIFY) => {
+            warn!("RVR motor fault report: {:?}", data.first());
+        }
+        (sphero::DID_SENSOR, sphero::CID_MOTOR_THERMAL_NOTIFY | sphero::CID_MOTOR_THERMAL_STATUS) => {
+            info!(
+                "RVR motor temps: left {:?} status {:?}, right {:?} status {:?}",
+                be_f32(0, data),
+                data.get(4),
+                be_f32(5, data),
+                data.get(9)
+            );
+        }
+        (sphero::DID_SENSOR, sphero::CID_ENCODER_COUNTS) if packet.is_response() => {
+            if let Some(b) = data.get(..8) {
+                info!(
+                    "RVR encoders: {} {}",
+                    i32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+                    i32::from_be_bytes([b[4], b[5], b[6], b[7]])
+                );
+            }
+        }
+        _ => {}
     }
 }
 
@@ -714,62 +935,111 @@ impl Rvr {
 async fn rover(tx: UartTx<'static, Async>) {
     let mut rvr = Rvr { tx, seq: 0 };
 
-    // The agent on the Pi gives up after one failed attempt; with no systemd
-    // here, keep retrying so powering the rover on later just works.
+    // Runs again whenever the rover goes quiet, so a rover that was off or
+    // asleep comes back without restarting anything.
     loop {
-        match rvr.connect().await {
-            Ok(percentage) => {
-                info!("RVR connected, battery {percentage}%");
+        loop {
+            match rvr.connect().await {
+                Ok(percentage) => {
+                    info!("RVR connected, battery {percentage}%");
+                    with_shared(|s| {
+                        s.rvr_connected = true;
+                        s.battery = Some(percentage);
+                        s.link_error = None;
+                        s.last_packet = Some(Instant::now());
+                    });
+                    break;
+                }
+                Err(message) => {
+                    warn!("RVR link check failed: {message}");
+                    with_shared(|s| s.link_error = Some(message));
+                    Timer::after(Duration::from_secs(5)).await;
+                }
+            }
+        }
+
+        // The stream normally proves the rover is alive. Without it, only the
+        // battery reply every 10 s does, so allow much longer.
+        let silence_limit = match rvr.start_streaming().await {
+            Ok(()) => {
+                info!("RVR pose streaming every {STREAM_PERIOD_MS} ms");
+                with_shared(|s| s.pose_error = None);
+                RVR_SILENCE_STREAMING
+            }
+            Err(message) => {
+                warn!("{message}");
+                with_shared(|s| s.pose_error = Some(message));
+                RVR_SILENCE_NO_STREAM
+            }
+        };
+        for (name, enabled) in [
+            ("stall", rvr.confirm(sphero::enable_motor_stall_notify).await),
+            ("fault", rvr.confirm(sphero::enable_motor_fault_notify).await),
+            ("thermal", rvr.confirm(sphero::enable_motor_thermal_notify).await),
+        ] {
+            info!("RVR motor {name} reports enabled: {enabled}");
+        }
+        with_shared(|s| s.last_packet = Some(Instant::now()));
+
+        let mut motor_report = Instant::now();
+        let mut thermal_report = Instant::now();
+        let mut last_moving = None;
+        let mut last_sent: Option<Drive> = None;
+        let mut last_write = Instant::now();
+        let mut battery_poll = Instant::now();
+        loop {
+            let silent = with_shared(|s| s.last_packet.is_none_or(|at| at.elapsed() > silence_limit));
+            if silent {
+                warn!("RVR went quiet; re-linking");
                 with_shared(|s| {
-                    s.rvr_connected = true;
-                    s.battery = Some(percentage);
-                    s.link_error = None;
+                    s.rvr_connected = false;
+                    s.link_error = Some("RVR stopped answering; re-linking");
+                    s.yaw = None;
+                    s.position = None;
                 });
                 break;
             }
-            Err(message) => {
-                warn!("RVR link check failed: {message}");
-                with_shared(|s| s.link_error = Some(message));
-                Timer::after(Duration::from_secs(5)).await;
+            if RESET_POSE.try_take().is_some() {
+                rvr.reset_pose().await;
             }
+            let command = with_shared(|s| s.drive());
+            let moving = command != Drive::Tracks(0, 0);
+            if moving {
+                last_moving = Some(Instant::now());
+            }
+            // Report while moving and briefly after, to see how each side ended.
+            if last_moving.is_some_and(|at: Instant| at.elapsed() < Duration::from_secs(1))
+                && motor_report.elapsed() >= Duration::from_millis(500)
+            {
+                motor_report = Instant::now();
+                let seq = rvr.next_seq();
+                rvr.send(sphero::encoder_counts(seq)).await;
+                if thermal_report.elapsed() >= Duration::from_secs(2) {
+                    thermal_report = Instant::now();
+                    let seq = rvr.next_seq();
+                    rvr.send(sphero::motor_thermal_status(seq)).await;
+                }
+            }
+            if last_sent != Some(command) || (moving && last_write.elapsed() >= MOTOR_REFRESH) {
+                let seq = rvr.next_seq();
+                let frame = match command {
+                    Drive::Tracks(left, right) => sphero::raw_motors(seq, left, right),
+                    Drive::Velocity(linear, yaw_rate) => sphero::drive_rc_si(seq, linear, yaw_rate),
+                };
+                rvr.send(frame).await;
+                last_sent = Some(command);
+                last_write = Instant::now();
+            } else if battery_poll.elapsed() >= Duration::from_secs(10) {
+                // Fire and forget: `uart_reader` stores the answer, so a slow or
+                // missing reply never delays a drive command.
+                battery_poll = Instant::now();
+                let seq = rvr.next_seq();
+                rvr.send(sphero::battery_percentage(seq)).await;
+            }
+            // Wake immediately on a key change; otherwise poll often enough to
+            // notice stale keys and to refresh a held command.
+            let _ = with_timeout(LOOP_POLL, MOTION_CHANGED.wait()).await;
         }
-    }
-
-    match rvr.start_streaming().await {
-        Ok(()) => info!("RVR pose streaming every {STREAM_PERIOD_MS} ms"),
-        Err(message) => {
-            warn!("{message}");
-            with_shared(|s| s.pose_error = Some(message));
-        }
-    }
-
-    let mut last_sent: Option<Drive> = None;
-    let mut last_write = Instant::now();
-    let mut battery_poll = Instant::now();
-    loop {
-        if RESET_POSE.try_take().is_some() {
-            rvr.reset_pose().await;
-        }
-        let command = with_shared(|s| s.drive());
-        let moving = command != Drive::Tracks(0, 0);
-        if last_sent != Some(command) || (moving && last_write.elapsed() >= MOTOR_REFRESH) {
-            let seq = rvr.next_seq();
-            let frame = match command {
-                Drive::Tracks(left, right) => sphero::raw_motors(seq, left, right),
-                Drive::Velocity(linear, yaw_rate) => sphero::drive_rc_si(seq, linear, yaw_rate),
-            };
-            rvr.send(frame).await;
-            last_sent = Some(command);
-            last_write = Instant::now();
-        } else if battery_poll.elapsed() >= Duration::from_secs(10) {
-            // Fire and forget: `uart_reader` stores the answer, so a slow or
-            // missing reply never delays a drive command.
-            battery_poll = Instant::now();
-            let seq = rvr.next_seq();
-            rvr.send(sphero::battery_percentage(seq)).await;
-        }
-        // Wake immediately on a key change; otherwise poll often enough to
-        // notice stale keys and to refresh a held command.
-        let _ = with_timeout(LOOP_POLL, MOTION_CHANGED.wait()).await;
     }
 }
+

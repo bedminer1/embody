@@ -69,7 +69,10 @@ pub fn read(stream: &mut TcpStream) -> io::Result<Incoming> {
 /// `{"reset_pose":true}`. Keys and velocity expire on the rover after 500 ms.
 pub fn send_control(stream: &mut TcpStream, control: &Value) -> io::Result<()> {
     let payload = control.to_string();
-    stream.write_all(b"C")?;
-    stream.write_all(&(payload.len() as u32).to_be_bytes())?;
-    stream.write_all(payload.as_bytes())
+    // One write per command: with TCP_NODELAY each write is its own packet.
+    let mut frame = Vec::with_capacity(5 + payload.len());
+    frame.push(b'C');
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(payload.as_bytes());
+    stream.write_all(&frame)
 }

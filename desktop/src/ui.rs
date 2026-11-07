@@ -69,10 +69,12 @@ impl Dashboard {
         let pivot_forward_percent = telemetry.and_then(|data| data.pivot_forward_percent);
         let tracks = telemetry.map_or([0, 0], |data| data.tracks);
         let motor_status = match telemetry {
-            Some(data) if data.error.is_some() => "Motor error · check rover agent",
-            Some(data) if data.rvr_connected => "Motor link ready",
-            Some(_) => "Camera only · rover not connected",
-            None => "Connecting...",
+            Some(Telemetry {
+                error: Some(error), ..
+            }) => format!("Motor error · {error}"),
+            Some(data) if data.rvr_connected => "Motor link ready".to_string(),
+            Some(_) => "Camera only · rover not connected".to_string(),
+            None => "Connecting...".to_string(),
         };
         let pose = match telemetry.and_then(|data| data.pose) {
             Some(pose) => format!(
