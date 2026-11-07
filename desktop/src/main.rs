@@ -1,3 +1,4 @@
+mod cli;
 mod controls;
 mod nav;
 mod protocol;
@@ -49,7 +50,7 @@ impl Options {
                 "--direct" => direct = Some(args.next().ok_or("--direct needs HOST or HOST:PORT")?),
                 "--places" => places = Some(PathBuf::from(args.next().ok_or("--places needs a FILE")?)),
                 "--help" | "-h" => {
-                    println!("Embody desktop\n\nUsage: embody-desktop [--target SSH_HOST | --direct HOST[:PORT]] [--json [--places FILE]]\n\nDefault: keyboard dashboard and live video window.\n--target: reach the Pi agent through an SSH tunnel (default pi5).\n--direct: connect straight to an agent on the network, e.g. the ESP32 (port 8765).\n--json: newline-delimited JSON commands, skills and telemetry for programs.\n--places: JSON file that keeps named places between runs.");
+                    println!("Embody desktop\n\nUsage: embody-desktop [--target SSH_HOST | --direct HOST[:PORT]] [--json [--places FILE]]\n       embody-desktop rover <command>   (one-shot JSON commands for LLMs; see `rover help`)\n\nDefault: keyboard dashboard and live video window.\n--target: reach the Pi agent through an SSH tunnel (default pi5).\n--direct: connect straight to an agent on the network, e.g. the ESP32 (port 8765).\n--json: newline-delimited JSON commands, skills and telemetry for programs.\n--places: JSON file that keeps named places between runs.");
                     std::process::exit(0);
                 }
                 _ if !arg.starts_with('-') => target = arg,
@@ -463,6 +464,10 @@ fn run() -> Result<(), String> {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("rover") {
+        std::process::exit(cli::main(&args[1..]));
+    }
     if let Err(error) = run() {
         eprintln!("{error}");
         std::process::exit(1);

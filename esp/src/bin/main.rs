@@ -79,11 +79,36 @@ esp_bootloader_esp_idf::esp_app_desc!();
 
 /// Same port the Pi agent serves, so the desktop only needs a new host.
 const TCP_PORT: u16 = 8765;
-/// Full-speed duty: the maximum. The Pi agent defaults to 70, which left the
-/// right side of this rover stalled.
-const SPEED: u8 = 255;
-/// Inner-track forward duty while pivoting, percent (matches agent.env).
-const PIVOT_FORWARD_PERCENT: u8 = 60;
+/// Full-speed duty, 255 by default (the maximum; the right side of this rover
+/// stalled at the Pi agent's default of 70). Build with `EMBODY_SPEED=180` for a
+/// quieter test build; the left-track scaling below was tuned at 255.
+const SPEED: u8 = match option_env!("EMBODY_SPEED") {
+    Some(text) => parse_duty(text),
+    None => 255,
+};
+
+/// Parse a duty from the build environment, failing the build if it is not 1..=255.
+const fn parse_duty(text: &str) -> u8 {
+    let bytes = text.as_bytes();
+    assert!(!bytes.is_empty() && bytes.len() <= 3, "EMBODY_SPEED must be 1 to 255");
+    let mut value: u32 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        assert!(bytes[i].is_ascii_digit(), "EMBODY_SPEED must be 1 to 255");
+        value = value * 10 + (bytes[i] - b'0') as u32;
+        i += 1;
+    }
+    assert!(value >= 1 && value <= 255, "EMBODY_SPEED must be 1 to 255");
+    value as u8
+}
+/// Left-track scale so both sides travel about equally on this rover, whose
+/// right side is weaker. Set from encoder counts with the tracks lifted, at
+/// full duty; re-measure if the tracks change.
+const LEFT_FORWARD_PERCENT: i16 = 81;
+const LEFT_REVERSE_PERCENT: i16 = 85;
+/// Inner-track forward duty while pivoting, percent. Pivoting on the ground
+/// needs both sides at full strength; the Pi agent uses 60.
+const PIVOT_FORWARD_PERCENT: u8 = 100;
 /// Keys older than this count as released (matches the Pi agent).
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(500);
 /// The RVR stops by itself if no drive command arrives for this long.
@@ -248,6 +273,7 @@ impl Shared {
             (_, None) => Drive::Tracks(0, 0),
             (Motion::Keys(keys), _) => {
                 let (left, right) = drive::tracks(keys, SPEED.into(), PIVOT_FORWARD_PERCENT.into());
+                let left = drive::trim_left(left, LEFT_FORWARD_PERCENT, LEFT_REVERSE_PERCENT);
                 Drive::Tracks(left, right)
             }
             (Motion::Velocity(linear, yaw_rate), _) => Drive::Velocity(linear, yaw_rate),

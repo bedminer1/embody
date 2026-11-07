@@ -42,9 +42,24 @@ pub fn tracks(keys: u8, speed: i16, pivot_forward_percent: i16) -> (i16, i16) {
     (left, right)
 }
 
+/// Scale the left track's duty to match a weaker right side, with separate
+/// percentages for each direction because the sides differ by direction.
+pub fn trim_left(left: i16, forward_percent: i16, reverse_percent: i16) -> i16 {
+    let percent = if left >= 0 { forward_percent } else { reverse_percent };
+    (i32::from(left) * i32::from(percent) / 100) as i16
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trims_left_by_direction() {
+        assert_eq!(trim_left(255, 69, 78), 175);
+        assert_eq!(trim_left(-255, 69, 78), -198);
+        assert_eq!(trim_left(0, 69, 78), 0);
+        assert_eq!(trim_left(255, 100, 100), 255);
+    }
 
     #[test]
     fn parses_keys_case_insensitively() {

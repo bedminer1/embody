@@ -160,7 +160,13 @@ ones only drop a frame.
 - With identical commands the right side has moved 55-70% as far as the left,
   and at times almost not at all. The packets decode identically for both
   sides, so this looks mechanical, but the cause is not confirmed.
-- Duty is 255 (maximum), with no ramp. Keep the tracks lifted when testing.
+- Key driving scales the left track to about 81% forward and 85% reverse to
+  match the right (`LEFT_FORWARD_PERCENT`, `LEFT_REVERSE_PERCENT`), so the
+  dashboard shows a lower left value. The `{"vel":...}` command is not scaled.
+- Pivoting (`A`/`D` alone) runs the inner track at 100% before left scaling.
+- Duty defaults to 255 (maximum), with no ramp. For quiet testing build with
+  `EMBODY_SPEED=180` (the balance trim was tuned at 255, so expect a slight
+  drift); flash a default build before real driving. Keep the tracks lifted when testing.
 - Opening the serial port can reset the board, ending any desktop session.
 
 ## Motor reports

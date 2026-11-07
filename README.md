@@ -75,7 +75,21 @@ Sphero's [Pi setup guide](https://sdk.sphero.com/raspberry-pi-setup/python-sdk-s
 - `desktop/src/`: Rust video window, in-place dashboard, terminal controls, JSON mode, protocol, and SSH tunnel. `nav.rs` holds the pose skills.
 - `brain/embody_brain.py`: Claude tool loop for typed tasks. `tools/sim_rover.py`: simulated rover for testing without hardware.
 
-For AI or other programs, run `cargo run --release -- --json`. It reads newline-delimited JSON on stdin and writes JSON events on stdout. Send `{"keys":"wa","duration_ms":500}` for a bounded drive command (maximum 2000 ms), `{"vel":[0.2,-30],"duration_ms":500}` for a bounded velocity (m/s, degrees/s), `{"stop":true}`, `{"snapshot":"/absolute/path/frame.jpg"}`, or `{"quit":true}`. Telemetry arrives at most five times a second as `{"type":"telemetry","data":...}`. The JSON mode has no terminal dashboard or video window; snapshot requests save the latest full-rate camera frame. Any request may carry an `"id"`, which its reply echoes.
+For an LLM or a script, the simplest route is one-shot commands. Each call connects, does one bounded action, stops the rover and prints exactly one JSON object, with a `code`, `hint` and `retryable` on failure:
+
+```sh
+cd desktop && cargo build --release --locked && cd ..
+export EMBODY_ROVER=<esp-ip>
+tools/embody help          # commands and limits, as JSON
+tools/embody status
+tools/embody move 45 1     # turn 45 degrees left, then drive 1 m (negative reverses)
+tools/embody move 0 0.5 0.2  # optional third value: drive speed in m/s (default 0.3)
+tools/embody stop
+```
+
+Only one client can connect at a time, so close the dashboard first. Each move reports the turn and distance it achieved, from the rover's own odometry (wheel encoders for distance, IMU for heading). That drifts with distance and slip, and turning on the spot is unreliable on the ground. The odometry source sits behind one enum in `desktop/src/cli.rs`, so visual odometry can be added later. The rover has no obstacle sensing.
+
+For a long-running stream, run `cargo run --release -- --json`. It reads newline-delimited JSON on stdin and writes JSON events on stdout. Send `{"keys":"wa","duration_ms":500}` for a bounded drive command (maximum 2000 ms), `{"vel":[0.2,-30],"duration_ms":500}` for a bounded velocity (m/s, degrees/s), `{"stop":true}`, `{"snapshot":"/absolute/path/frame.jpg"}`, or `{"quit":true}`. Telemetry arrives at most five times a second as `{"type":"telemetry","data":...}`. The JSON mode has no terminal dashboard or video window; snapshot requests save the latest full-rate camera frame. Any request may carry an `"id"`, which its reply echoes.
 
 ### Pose and skills
 

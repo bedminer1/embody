@@ -18,7 +18,7 @@ pub const DEFAULT_SPEED: f64 = 0.3;
 /// Fastest a skill will turn, degrees/s.
 const MAX_YAW_RATE: f64 = 90.0;
 /// Slowest useful commands; below these the tracks may not move at all.
-const MIN_SPEED: f64 = 0.06;
+pub const MIN_SPEED: f64 = 0.06;
 const MIN_YAW_RATE: f64 = 12.0;
 /// Proportional gains: 1/s on distance, 1/s on heading error.
 const LINEAR_GAIN: f64 = 1.2;
@@ -95,8 +95,11 @@ fn turn_rate(error: f64) -> f64 {
     }
 }
 
+/// Speed for the final approach. Tapering to a crawl stalls the tracks, so the
+/// floor is half the commanded speed rather than the absolute minimum.
 fn approach_speed(remaining: f64, limit: f64) -> f64 {
-    (LINEAR_GAIN * remaining).clamp(MIN_SPEED, limit)
+    let floor = MIN_SPEED.max(0.5 * limit).min(limit);
+    (LINEAR_GAIN * remaining).clamp(floor, limit)
 }
 
 /// Watches an error that should keep shrinking.
