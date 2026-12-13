@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 .venv/
 places.json
+
+# ESP32-CAM Arduino firmware Wi-Fi credentials (never commit)
+esp32cam/secrets.h
