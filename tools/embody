@@ -1,0 +1,4 @@
+#!/bin/sh
+# One-shot rover commands for LLMs and scripts; `tools/embody help` lists them.
+# Build first: cd desktop && cargo build --release --locked
+exec "$(dirname "$0")/../desktop/target/release/embody-desktop" rover "$@"
